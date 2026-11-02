@@ -227,6 +227,9 @@ fn fullscreen(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgp
 
 impl shader::Pipeline for FieldPipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        // wgpu panics on a validation error by default, and a panic here
+        // ends the host: log and report it instead (crash.rs).
+        device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| crate::crash::wgpu_error(&e)));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mesh vst field"),
             source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(SHADER)),

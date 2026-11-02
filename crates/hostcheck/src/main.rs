@@ -3,6 +3,7 @@
 //! ```text
 //! hostcheck suite  <bundle.clap> [--library DIR] [--out DIR]   # every scenario, with assertions
 //! hostcheck render <bundle.clap> --mode bass --seed 7 --bars 8 --out bass.wav [--stopped] [--release-at 4]
+//! hostcheck gui    <bundle.clap> [--cycles 6] [--instances 2] [--scales 1,1.25,1.5] [--open-ms 1500] [--step-timeout 60]
 //! ```
 //!
 //! A render holds `--key` from the first block, sends the transport every
@@ -23,7 +24,9 @@ use clack_host::events::EventFlags;
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, SecondsTime};
 
-const PLUGIN_ID: &[u8] = b"io.github.dataO1.mesh-vst";
+mod gui;
+
+pub(crate) const PLUGIN_ID: &[u8] = b"io.github.dataO1.mesh-vst";
 const SR: f64 = 48_000.0;
 const BLOCK: usize = 512;
 /// Stopped blocks before a render (see `Render::warmup`).
@@ -31,7 +34,7 @@ const WARMUP_BLOCKS: usize = 4;
 /// The plugin's port layout with the 16 mod outputs.
 const MOD_OUT_LAYOUT: u32 = 1;
 
-type Error = Box<dyn std::error::Error>;
+pub(crate) type Error = Box<dyn std::error::Error>;
 
 struct Host;
 struct Shared;
@@ -562,7 +565,7 @@ fn suite(entry: &PluginEntry, library: Option<PathBuf>, out: &Path) -> Result<Re
 
 fn main() -> Result<(), Error> {
     let mut args = std::env::args().skip(1);
-    let cmd = args.next().ok_or("usage: hostcheck suite|render <bundle.clap> [options]")?;
+    let cmd = args.next().ok_or("usage: hostcheck suite|render|gui <bundle.clap> [options]")?;
     let bundle = args.next().ok_or("missing bundle path")?;
     let mut opt: BTreeMap<String, Vec<String>> = BTreeMap::new();
     while let Some(a) = args.next() {
@@ -629,6 +632,14 @@ fn main() -> Result<(), Error> {
             a.write(&out)?;
             println!("{}: peak {:.1} dBFS, rms {:.1} dBFS, finite {}", out.display(), a.peak_db(), a.rms_db(0.0, a.secs()), a.finite());
             Ok(())
+        }
+        "gui" => {
+            let num = |k: &str, d: u64| get(k).map_or(Ok(d), |s| s.parse::<u64>());
+            let scales = get("scales").unwrap_or_else(|| "1,1.25,1.5".into()).split(',').map(str::parse).collect::<Result<Vec<f64>, _>>()?;
+            gui::run(
+                &entry,
+                &gui::Settings { cycles: num("cycles", 6)? as usize, instances: num("instances", 2)? as usize, scales, open_ms: num("open-ms", 1500)?, step_timeout: num("step-timeout", 60)? },
+            )
         }
         c => Err(format!("unknown command {c}").into()),
     }

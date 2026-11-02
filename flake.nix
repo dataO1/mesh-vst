@@ -100,14 +100,14 @@
           echo "$out"
         '';
 
-        # Windows bundles, cross-compiled with mingw-w64.
+        # Windows builds, cross-compiled with mingw-w64. `debug` keeps the
+        # symbols, for crash stack traces (the release strips them).
         mingw = pkgs.pkgsCross.mingwW64;
-        windows = craneLib.mkCargoDerivation {
-          inherit src dummySrc;
-          pname = "mesh-vst-windows";
+        mkWindows = { pname, debug ? false, build, install }: craneLib.mkCargoDerivation {
+          inherit src dummySrc pname;
           version = "0.1.0";
-          CARGO_PROFILE_RELEASE_DEBUG = "0";
-          CARGO_PROFILE_RELEASE_STRIP = "symbols";
+          CARGO_PROFILE_RELEASE_DEBUG = if debug then "1" else "0";
+          CARGO_PROFILE_RELEASE_STRIP = if debug then "none" else "symbols";
           strictDeps = true;
           doCheck = false;
           cargoArtifacts = null;
@@ -115,12 +115,42 @@
           depsBuildBuild = [ mingw.stdenv.cc ];
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "${mingw.stdenv.cc}/bin/${mingw.stdenv.cc.targetPrefix}cc";
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-L native=${mingw.windows.pthreads}/lib";
-          buildPhaseCargoCommand = "cargo xtask bundle mesh-vst --release --target x86_64-pc-windows-gnu";
-          installPhaseCommand = ''
-            mkdir -p $out/clap $out/vst3
+          # C parts of crates (ring, for sending reports) build for Windows too.
+          CC_x86_64_pc_windows_gnu = "${mingw.stdenv.cc}/bin/${mingw.stdenv.cc.targetPrefix}cc";
+          AR_x86_64_pc_windows_gnu = "${mingw.stdenv.cc.bintools.bintools}/bin/${mingw.stdenv.cc.targetPrefix}ar";
+          buildPhaseCargoCommand = build;
+          installPhaseCommand = install;
+        };
+        # The release keeps its symbols apart: the bundles are stripped and
+        # $out/debug holds the split debug files, which resolve the frame
+        # offsets in crash reports (`nix run .#symbolize`). `debug` leaves the
+        # symbols in the bundles instead (for winedbg).
+        objcopy = "${mingw.stdenv.cc.bintools.bintools}/bin/${mingw.stdenv.cc.targetPrefix}objcopy";
+        windowsBundles = debug: mkWindows {
+          debug = true;
+          pname = if debug then "mesh-vst-windows-debug" else "mesh-vst-windows";
+          build = "cargo xtask bundle mesh-vst --release --target x86_64-pc-windows-gnu";
+          install = ''
+            mkdir -p $out/clap $out/vst3 $out/debug
             cp -r "target/bundled/mesh vst.clap" $out/clap/
             cp -r "target/bundled/mesh vst.vst3" $out/vst3/
+          '' + pkgs.lib.optionalString (!debug) ''
+            split() {
+              ${objcopy} --only-keep-debug "$1" "$out/debug/$2"
+              ${objcopy} --strip-debug --strip-unneeded --add-gnu-debuglink="$out/debug/$2" "$1"
+            }
+            split "$out/clap/mesh vst.clap" "mesh-vst.clap.debug"
+            split "$out/vst3/mesh vst.vst3/Contents/x86_64-win/mesh vst.vst3" "mesh-vst.vst3.debug"
           '';
+        };
+        windows = windowsBundles false;
+        windows-debug = windowsBundles true;
+        # The CLAP test host as a Windows program, for the Wine suite.
+        hostcheck-windows = mkWindows {
+          pname = "hostcheck-windows";
+          debug = true;
+          build = "cargo build --release -p hostcheck --target x86_64-pc-windows-gnu";
+          install = "mkdir -p $out/bin && cp target/x86_64-pc-windows-gnu/release/hostcheck.exe $out/bin/";
         };
 
         # Release archives: CLAP and VST3 bundles per platform.
@@ -131,6 +161,27 @@
           chmod -R u+w work
           (cd work/linux && zip -qr $out/mesh-vst-linux-x86_64.zip .)
           (cd work/windows && zip -qr $out/mesh-vst-windows-x86_64.zip .)
+          # The Windows debug symbols, for resolving crash reports of this release.
+          (cd ${windows}/debug && zip -qr $out/mesh-vst-windows-x86_64-debug-symbols.zip .)
+        '';
+
+        symbolize = import ./nix/symbolize.nix { inherit pkgs windows; };
+        wineTest = import ./nix/wine-test.nix { inherit pkgs windows hostcheck-windows symbolize; };
+
+        # Deploy the report relay (report-relay/): its code, then the GitHub token
+        # from the sops file report-relay/secrets.yaml as the Worker secret.
+        relayDeploy = pkgs.writeShellScript "mesh-vst-relay-deploy" ''
+          set -euo pipefail
+          export PATH="${pkgs.lib.makeBinPath [ pkgs.sops pkgs.wrangler pkgs.git pkgs.coreutils ]}:$PATH"
+          cd "$(git rev-parse --show-toplevel)/report-relay"
+          secrets=secrets.yaml
+          [ -f "$secrets" ] || { echo "no report-relay/secrets.yaml: create it with sops report-relay/secrets.yaml (github_token: ...)"; exit 1; }
+          # A Cloudflare API token in the file replaces wrangler's own login.
+          if cf=$(sops -d --extract '["cloudflare_api_token"]' "$secrets" 2>/dev/null); then
+            export CLOUDFLARE_API_TOKEN="$cf"
+          fi
+          wrangler deploy
+          sops -d --extract '["github_token"]' "$secrets" | wrangler secret put GITHUB_TOKEN
         '';
 
         hostcheck = craneLib.buildPackage (common // {
@@ -218,7 +269,7 @@
         packages = {
           default = plugin;
           mesh-vst = plugin;
-          inherit hostcheck clap-validator standalone windows release;
+          inherit hostcheck clap-validator standalone windows windows-debug hostcheck-windows release;
         };
 
         checks = {
@@ -242,6 +293,11 @@
             mean=$(${pkgs.imagemagick}/bin/magick $TMPDIR/editor.png -format "%[fx:mean]" info:)
             echo "editor screenshot mean $mean" | tee $out
             awk -v m="$mean" 'BEGIN { exit !(m > 0.02) }'
+          '';
+          # The report relay's tests (report-relay/).
+          relay = pkgs.runCommand "mesh-vst-relay-test" { } ''
+            cp -r ${./report-relay} relay
+            cd relay && ${pkgs.nodejs}/bin/node --test test/worker.test.js | tee $out
           '';
           # End to end through a CLAP host: every scenario of `hostcheck suite`,
           # with the built-in sounds and a synthesized library.
@@ -272,6 +328,13 @@
           };
           hostcheck = { type = "app"; program = "${hostcheck}/bin/hostcheck"; };
           clap-validator = { type = "app"; program = "${clap-validator}/bin/clap-validator"; };
+          # The Windows bundles through clap-validator, pluginval and an editor
+          # stress test under Wine, with crash reports: nix run .#wine-test -- [out dir]
+          wine-test = { type = "app"; program = toString wineTest; };
+          # The report relay with its token from sops: nix run .#relay-deploy
+          relay-deploy = { type = "app"; program = toString relayDeploy; };
+          # A crash report's frames as functions and lines: nix run .#symbolize -- report.json
+          symbolize = { type = "app"; program = toString symbolize; };
         };
 
         devShells.default = craneLib.devShell {
@@ -296,6 +359,9 @@
           Test
             nix flake check                unit tests, clippy, clap-validator, e2e suite, gui, Windows build
             nix run .#e2e -- ~/Music/x     end-to-end suite against a real sample folder (read only)
+            nix run .#wine-test            the Windows bundles under Wine: clap-validator, pluginval, editor stress
+                                           test, crash capture; out dir with summary.txt and resolved reports
+            nix run .#symbolize -- r.json  a crash report's frames as functions and lines
             cargo test -p mesh-vst-core    core tests (here in the devshell)
 
           Build

@@ -48,6 +48,8 @@ pub struct UiShared {
     pub link_id: AtomicU64,
     pub host: AtomicU64,
     pub host_bands: [AtomicU8; crate::link::BANDS],
+    /// What Splice did in the last block ([`crate::link::state`]).
+    pub splice_state: AtomicU8,
     /// The pinned phrases' seeds ([`UiState::phrase_pins`]): 0 = none, else
     /// `1 << 32 | seed`.
     pub phrase_pins: [AtomicU64; 4],
@@ -88,6 +90,7 @@ impl Default for UiShared {
             link_id: AtomicU64::new(0),
             host: AtomicU64::new(0),
             host_bands: std::array::from_fn(|_| AtomicU8::new(0)),
+            splice_state: AtomicU8::new(crate::link::state::NO_LINK),
             phrase_pins: std::array::from_fn(|_| AtomicU64::new(0)),
             drum_layout: std::sync::Mutex::new(None),
             playing_slot: AtomicU8::new(255),

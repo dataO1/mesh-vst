@@ -25,6 +25,9 @@ pub mod params;
 pub mod patterns;
 pub mod ui;
 pub mod link;
+pub mod crash;
+pub mod report;
+pub mod log;
 pub mod visual;
 pub mod worker;
 
@@ -162,6 +165,7 @@ pub struct MeshVst {
 
 impl Default for MeshVst {
     fn default() -> Self {
+        crash::install();
         Self {
             params: Arc::new(MeshParams::default()),
             sample_rate: 48_000.0,
@@ -436,7 +440,10 @@ impl MeshVst {
         let bar = (beat * TICKS_PER_BEAT / mesh_vst_core::TICKS_PER_BAR as f64).floor().max(0.0) as u64;
         let host = self.ui.host.load(Relaxed);
         let amount = self.params.splice.value();
-        let Some(link) = self.link.as_mut() else { return };
+        let Some(link) = self.link.as_mut() else {
+            self.ui.splice_state.store(link::state::NO_LINK, Relaxed);
+            return;
+        };
         let lane = match mode {
             Mode::Drums => self.drums.as_mut(),
             Mode::Bass => self.bass.as_mut(),
@@ -457,6 +464,14 @@ impl MeshVst {
                 d.bars
             }),
         };
+        let state = match (host, followed.is_some()) {
+            (0, _) => link::state::NO_HOST,
+            (link::SIDECHAIN, _) if self.sidechain.heard() => link::state::SIDECHAIN,
+            (link::SIDECHAIN, _) => link::state::SIDECHAIN_SILENT,
+            (_, true) => link::state::FOLLOWING,
+            (_, false) => link::state::HOST_MISSING,
+        };
+        self.ui.splice_state.store(state, Relaxed);
         match followed {
             Some(bars) => l.player.set_splice(amount, &bars),
             None => l.player.set_splice(0.5, &[]),
@@ -744,6 +759,8 @@ impl Plugin for MeshVst {
     }
 
     fn editor(&mut self, _executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        crash::install();
+        crash::test_crash();
         editor::create(self.editor_state.clone(), editor::EditorData { params: self.params.clone(), shared: self.ui.clone() })
     }
 
@@ -770,7 +787,28 @@ impl Plugin for MeshVst {
             self.ui.link_id.store(u.link_id, std::sync::atomic::Ordering::Relaxed);
             self.ui.host.store(u.host.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
         }
-        self.link = link::Link::open(self.ui.link_id.load(std::sync::atomic::Ordering::Relaxed)).ok();
+        let id = self.ui.link_id.load(std::sync::atomic::Ordering::Relaxed);
+        let host = self.ui.host.load(std::sync::atomic::Ordering::Relaxed);
+        self.link = match link::Link::open(id) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                log::log!("splice: could not open {}: {e}", link::path().display());
+                None
+            }
+        };
+        crash::update(|m| {
+            m.sample_rate = Some(config.sample_rate as f64);
+            m.max_block = Some(config.max_buffer_size);
+            m.layout = _layout.names.layout.map(str::to_string);
+        });
+        log::log!(
+            "activate: mesh vst {} on {}, {} Hz, layout {:?}, instance {id:016x}, host {host:016x}, link {}",
+            Self::VERSION,
+            std::env::consts::OS,
+            config.sample_rate,
+            _layout.names.layout,
+            link::path().display()
+        );
 
         let (layout, bank) = builtin::drum_kit(sr).build();
         if let Ok(mut l) = self.ui.drum_layout.lock() {

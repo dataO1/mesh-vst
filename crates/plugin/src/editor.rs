@@ -231,7 +231,6 @@ pub enum Message {
     FormSource(FormSource),
     ExportForm,
     Transpose(i32),
-    ToggleLibrary,
     LowPower,
     RollSlot(Slot),
     PinSlot(Slot),
@@ -243,8 +242,14 @@ pub enum Message {
     NewRoot(NewRootMode),
     Bend(BendItem),
     ModSource(usize, SourceItem),
-    FolderInput(String),
-    AddFolder,
+    PickFolder,
+    /// Crash reports from earlier sessions: send, dismiss, always send.
+    SendReports,
+    DismissReports,
+    AutoReport(bool),
+    ShowReports,
+    BugNote(String),
+    SendBug,
     RemoveFolder(usize),
     Rescan,
     UnisonVoices(i32),
@@ -262,9 +267,19 @@ pub struct Gui {
     data: PersistentState<EditorData>,
     ctx: IcedNiceContext,
     library: Option<Library>,
-    show_library: bool,
     show_settings: bool,
-    folder_input: String,
+    /// The folder dialog running on its thread, until it answers.
+    picking: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    /// Reports waiting to be sent (crash.rs), and the sender's answer.
+    reports: Vec<PathBuf>,
+    sending: Option<std::sync::mpsc::Receiver<(usize, usize, String)>>,
+    bug_note: String,
+    auto_report: bool,
+    /// The automatic send ran this session (it does not retry).
+    report_tried: bool,
+    /// What the log last got: the other instances and Splice's state.
+    logged_peers: Vec<u64>,
+    logged_state: u8,
     pool: Pool,
     favorites: Vec<Favorite>,
     grabbed: Option<Knob>,
@@ -323,14 +338,26 @@ impl Gui {
         }
         let view = std::env::var("MESH_VST_DEMO_VIEW").unwrap_or_default();
         let demo_drag = view == "drag";
-        let link = crate::link::Link::open(data.shared.link_id.load(Ordering::Relaxed)).ok();
+        let link = match crate::link::Link::open(data.shared.link_id.load(Ordering::Relaxed)) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                crate::log::log!("editor: could not open the Splice link {}: {e}", crate::link::path().display());
+                None
+            }
+        };
         Self {
             data,
             ctx,
             library: None,
-            show_library: view == "library",
-            show_settings: view == "settings",
-            folder_input: String::new(),
+            show_settings: view == "settings" || view == "library",
+            picking: None,
+            reports: crate::crash::collect(),
+            sending: None,
+            bug_note: String::new(),
+            auto_report: crate::report::auto_send(),
+            report_tried: false,
+            logged_peers: Vec::new(),
+            logged_state: u8::MAX,
             pool: Pool::Kick,
             favorites: load_favorites(),
             grabbed: None,
@@ -803,12 +830,6 @@ impl Gui {
                     self.set_int(&params.transpose, v);
                 }
             }
-            Message::ToggleLibrary => {
-                self.show_library = !self.show_library;
-                if self.show_library {
-                    self.library();
-                }
-            }
             Message::RollSlot(slot) => {
                 self.record();
                 let (pool, prefer) = slot.source();
@@ -866,7 +887,9 @@ impl Gui {
             }
             Message::ToggleSettings => {
                 self.show_settings = !self.show_settings;
-                self.show_library = false;
+                if self.show_settings {
+                    self.library();
+                }
             }
             Message::Phrase(v) => {
                 self.record();
@@ -899,18 +922,45 @@ impl Gui {
                     self.data.shared.load_mod_map(&u);
                 }
             }
-            Message::FolderInput(s) => self.folder_input = s,
-            Message::AddFolder => {
-                let p = PathBuf::from(self.folder_input.trim());
-                if p.is_dir() {
-                    let mut folders = worker::library_folders();
-                    if !folders.contains(&p) {
-                        folders.push(p);
-                        self.save_folders(folders);
+            Message::SendReports => self.send_reports(),
+            Message::DismissReports => {
+                crate::report::dismiss(&std::mem::take(&mut self.reports));
+            }
+            Message::AutoReport(on) => {
+                self.auto_report = on;
+                crate::report::set_auto_send(on);
+                if on {
+                    self.send_reports();
+                }
+            }
+            Message::ShowReports => {
+                if let Some(d) = crate::crash::dir() {
+                    crate::report::open(&d.display().to_string());
+                }
+            }
+            Message::BugNote(s) => self.bug_note = s,
+            Message::SendBug => {
+                let note = self.bug_note.trim().to_string();
+                if note.is_empty() {
+                    self.toast = "describe the bug first".into();
+                } else if let Some(p) = crate::report::bug(&note) {
+                    self.bug_note.clear();
+                    self.reports.insert(0, p);
+                    self.send_reports();
+                }
+            }
+            Message::PickFolder => {
+                // The system dialog blocks, so it runs on its own thread;
+                // `animate` takes the answer.
+                if self.picking.is_none() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let spawned = std::thread::Builder::new().name("mesh-vst-pick".into()).spawn(move || {
+                        let _ = tx.send(rfd::FileDialog::new().set_title("mesh vst: add a library folder").pick_folder());
+                    });
+                    match spawned {
+                        Ok(_) => self.picking = Some(rx),
+                        Err(e) => self.toast = format!("could not open the folder dialog: {e}"),
                     }
-                    self.folder_input.clear();
-                } else {
-                    self.toast = format!("not a folder: {}", p.display());
                 }
             }
             Message::RemoveFolder(i) => {
@@ -920,10 +970,7 @@ impl Gui {
                     self.save_folders(folders);
                 }
             }
-            Message::Rescan => {
-                self.scan_in_background();
-                self.toast = "scanning the library…".into();
-            }
+            Message::Rescan => self.scan_in_background(),
             Message::UnisonVoices(v) => {
                 let params = self.data.params.clone();
                 self.set_int(&params.unison_voices, v);
@@ -960,6 +1007,7 @@ impl Gui {
                     u.host = (id != 0).then_some(id);
                 }
                 self.data.shared.host.store(id, Ordering::Relaxed);
+                crate::log::log!("splice: instance {:016x} picks host {id:016x}", self.data.shared.link_id.load(Ordering::Relaxed));
             }
             Message::UnisonMode(m) => {
                 self.record();
@@ -1052,6 +1100,46 @@ impl Gui {
             if let Some(l) = self.link.as_ref() {
                 self.peers = l.peers();
             }
+            self.log_splice();
+        }
+        if self.auto_report && !self.report_tried && !self.reports.is_empty() {
+            self.send_reports();
+        }
+        // The report sender answered.
+        if let Some(rx) = &self.sending {
+            if let Ok((sent, failed, last)) = rx.try_recv() {
+                self.sending = None;
+                self.reports = crate::crash::collect();
+                self.toast = match (sent, failed) {
+                    (s, 0) => format!("report sent ({s}): {last}"),
+                    (_, f) => format!("{f} report(s) not sent ({last}); they stay for the next try"),
+                };
+                if failed > 0 && sent == 0 {
+                    // No relay: offer GitHub's own page for the newest one.
+                    if let Some(p) = self.reports.first() {
+                        if let Some(r) = crate::crash::load(p) {
+                            crate::report::open(&crate::report::issue_url(&r, p));
+                        }
+                    }
+                }
+            }
+        }
+        // The folder dialog answered.
+        if let Some(rx) = &self.picking {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.picking = None;
+                    if let Some(p) = picked {
+                        let mut folders = worker::library_folders();
+                        if !folders.contains(&p) {
+                            folders.push(p);
+                            self.save_folders(folders);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.picking = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         // Read the cache again when a scan finished (the kit generation moved)
         // or while the panel waits for the loader's first scan.
@@ -1061,7 +1149,7 @@ impl Gui {
             self.seen_generation = generation;
             self.library = None;
         }
-        if (self.show_library || self.show_settings) && self.library.is_none() {
+        if self.show_settings && self.library.is_none() {
             self.library();
         }
         let shared = self.data.shared.clone();
@@ -1166,21 +1254,85 @@ impl Gui {
         self.scan_in_background();
     }
 
+    /// Send the waiting reports on a thread; `animate` takes the answer.
+    fn send_reports(&mut self) {
+        self.report_tried = true;
+        if self.sending.is_some() || self.reports.is_empty() {
+            return;
+        }
+        let files = self.reports.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("mesh-vst-report".into()).spawn(move || {
+            let _ = tx.send(crate::report::send_files(&files));
+        });
+        match spawned {
+            Ok(_) => {
+                self.sending = Some(rx);
+                self.toast = "sending the report…".into();
+            }
+            Err(e) => self.toast = format!("could not send: {e}"),
+        }
+    }
+
+    /// The line over the editor while reports wait.
+    fn report_banner(&self) -> Element<'_, Message> {
+        let newest = self.reports.first().and_then(|p| crate::crash::load(p));
+        let what = match newest.as_ref().map(|r| r.kind.as_str()) {
+            Some("bug") => "a bug report waits to be sent".to_string(),
+            Some(k) => format!("mesh vst hit an error earlier ({k}: {})", newest.as_ref().map_or("", |r| r.message.as_str()).chars().take(90).collect::<String>()),
+            None => "a report waits to be sent".to_string(),
+        };
+        let n = self.reports.len();
+        let label = if n > 1 { format!("{what} · {n} reports") } else { what };
+        container(
+            row![
+                text(label).font(DATA_FONT).size(12).color(DIM),
+                Space::new().width(Length::Fill),
+                chip_sm(if self.sending.is_some() { "sending…" } else { "send" }, false, self.sending.is_none().then_some(Message::SendReports)),
+                chip_sm("always send", self.auto_report, Some(Message::AutoReport(!self.auto_report))),
+                chip_sm("folder", false, Some(Message::ShowReports)),
+                chip_sm("dismiss", false, Some(Message::DismissReports)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 24])
+        .width(Length::Fill)
+        .style(|_| bar_style())
+        .into()
+    }
+
     /// Scan the library folders on a thread, save the cache, then make the
     /// loader and the editor read it again.
     fn scan_in_background(&mut self) {
+        if worker::SCAN.running.load(Ordering::Acquire) {
+            self.toast = "a scan is running already".into();
+            return;
+        }
         self.library = None;
         let shared = self.data.shared.clone();
         let _ = std::thread::Builder::new().name("mesh-vst-scan".into()).spawn(move || {
-            let cache = worker::cache_file();
-            let mut lib = cache.as_deref().map(Library::load).unwrap_or_default();
-            lib.folders = worker::library_folders();
-            lib.scan();
-            if let Some(c) = &cache {
-                let _ = lib.save(c);
-            }
+            worker::scan_library();
             shared.bump_kit();
         });
+    }
+
+    /// Splice's view for the log: the other instances when they change, and
+    /// what the audio thread does with its host.
+    fn log_splice(&mut self) {
+        let me = self.data.shared.link_id.load(Ordering::Relaxed);
+        let ids: Vec<u64> = self.peers.iter().map(|p| p.id).collect();
+        if ids != self.logged_peers {
+            let list: Vec<String> = self.peers.iter().map(|p| format!("{:016x} '{}' follows {:016x}", p.id, p.label, p.follows)).collect();
+            crate::log::log!("splice: instance {me:016x} sees {} others: [{}]", ids.len(), list.join(", "));
+            self.logged_peers = ids;
+        }
+        let state = self.data.shared.splice_state.load(Ordering::Relaxed);
+        if state != self.logged_state {
+            let host = self.data.shared.host.load(Ordering::Relaxed);
+            crate::log::log!("splice: instance {me:016x} host {host:016x}: {}", crate::link::state::name(state));
+            self.logged_state = state;
+        }
     }
 
     /// The form's seeds as the lane plays them.
@@ -1264,7 +1416,6 @@ impl Gui {
             Space::new().width(Length::Fill),
             chip_sm("undo", false, can_undo.then_some(Message::Undo)),
             chip_sm("redo", false, can_redo.then_some(Message::Redo)),
-            chip_sm("library", self.show_library, Some(Message::ToggleLibrary)),
             chip_sm("set", self.show_settings, Some(Message::ToggleSettings)),
         ]
         .spacing(6)
@@ -1462,10 +1613,8 @@ impl Gui {
         let toast: Element<Message> = if drums { text(self.toast.clone()).font(DATA_FONT).size(11).color(DIM).into() } else { Space::new().height(0).into() };
         let footer = container(column![strip, container(cards).height(Length::Fill), toast].spacing(5)).height(FOOTER_H).padding([7, 24]).width(Length::Fill).style(|_| bar_style());
 
-        let mut screen = column![top, body, footer];
-        if self.show_library {
-            screen = column![top_spacer(), self.library_panel()];
-        } else if self.show_settings {
+        let mut screen = if self.reports.is_empty() { column![top, body, footer] } else { column![self.report_banner(), top, body, footer] };
+        if self.show_settings {
             screen = column![top_spacer(), self.settings_panel()];
         }
         let base = container(screen).width(Length::Fill).height(Length::Fill).style(|_| container::Style {
@@ -1605,6 +1754,29 @@ impl Gui {
             );
         }
 
+        let log = crate::log::path().map_or_else(String::new, |p| format!("log: {}", p.display()));
+        let report = column![
+            small("REPORT A BUG"),
+            iced::widget::text_input("what went wrong?", &self.bug_note).on_input(Message::BugNote).on_submit(Message::SendBug).font(DATA_FONT).size(12),
+            row![
+                button(text(if self.sending.is_some() { "sending…" } else { "send" }).font(DATA_FONT).size(11)).on_press_maybe(self.sending.is_none().then_some(Message::SendBug)).padding([3, 6]).style(|_, s| btn(false, s)),
+                button(text("reports folder").font(DATA_FONT).size(11)).on_press(Message::ShowReports).padding([3, 6]).style(|_, s| btn(false, s)),
+            ]
+            .spacing(8),
+            iced::widget::checkbox(self.auto_report).label("send crash reports automatically").on_toggle(Message::AutoReport).size(12).text_size(11).font(DATA_FONT),
+            small("a report holds the error, the log and the setup (OS, DAW, GPU); no files or presets"),
+        ]
+        .spacing(6);
+        let left = column![pattern, scrollable(mods).height(Length::Fill), report, text(log).font(DATA_FONT).size(10).color(DIM)].spacing(18).width(280);
+        column![
+            row![text("SETTINGS").font(DISPLAY_FONT).size(18).color(DIM), Space::new().width(Length::Fill), button(text("close").font(DATA_FONT).size(12)).on_press(Message::ToggleSettings).style(|_, s| btn(false, s))].padding([12, 24]),
+            row![left, self.library_panel()].spacing(32).padding([12, 24]),
+        ]
+        .into()
+    }
+
+    /// The library folders, the scan's progress, the pools and their files.
+    fn library_panel(&self) -> Element<'_, Message> {
         let mut folders = column![small("LIBRARY FOLDERS")].spacing(6);
         if std::env::var_os(worker::LIBRARY_ENV).is_some() {
             folders = folders.push(small("set by MESH_VST_LIBRARY: edits here apply without it"));
@@ -1619,40 +1791,27 @@ impl Gui {
                 .align_y(Alignment::Center),
             );
         }
+        let scanning = worker::SCAN.running.load(Ordering::Acquire);
+        let add = if self.picking.is_some() { "choosing…" } else { "add folder…" };
         folders = folders.push(
             row![
-                iced::widget::text_input("/path/to/samples", &self.folder_input)
-                    .on_input(Message::FolderInput)
-                    .on_submit(Message::AddFolder)
-                    .font(DATA_FONT)
-                    .size(12),
-                button(text("add").font(DATA_FONT).size(11)).on_press(Message::AddFolder).padding([3, 6]).style(|_, s| btn(false, s)),
+                button(text(add).font(DATA_FONT).size(11)).on_press_maybe(self.picking.is_none().then_some(Message::PickFolder)).padding([3, 6]).style(|_, s| btn(false, s)),
+                button(text("rescan").font(DATA_FONT).size(11)).on_press_maybe((!scanning).then_some(Message::Rescan)).padding([3, 6]).style(|_, s| btn(false, s)),
             ]
             .spacing(8),
         );
-        folders = folders.push(button(text("rescan").font(DATA_FONT).size(11)).on_press(Message::Rescan).padding([3, 6]).style(|_, s| btn(false, s)));
+        folders = folders.push(scan_status());
 
-        column![
-            row![text("SETTINGS").font(DISPLAY_FONT).size(18).color(DIM), Space::new().width(Length::Fill), button(text("close").font(DATA_FONT).size(12)).on_press(Message::ToggleSettings).style(|_, s| btn(false, s))].padding([12, 24]),
-            row![container(pattern).width(300), scrollable(mods).width(260).height(Length::Fill), container(folders).width(Length::Fill)].spacing(32).padding([12, 24]),
-        ]
-        .into()
+        let content: Element<Message> = match self.library.as_ref() {
+            None => text("loading the library…").font(DATA_FONT).size(13).color(DIM).into(),
+            Some(lib) if lib.is_empty() && !lib.folders.is_empty() => text("the pools fill when the scan ends (the first scan reads every file once)").font(DATA_FONT).size(13).color(DIM).into(),
+            Some(lib) => self.pools_view(lib),
+        };
+        column![folders, content].spacing(18).width(Length::Fill).into()
     }
 
-    fn library_panel(&self) -> Element<'_, Message> {
-        let header = row![
-            text("LIBRARY").font(DISPLAY_FONT).size(18).color(DIM),
-            Space::new().width(Length::Fill),
-            button(text("close").font(DATA_FONT).size(12)).on_press(Message::ToggleLibrary).style(|_, s| btn(false, s)),
-        ]
-        .padding([12, 24]);
-        let Some(lib) = self.library.as_ref() else {
-            return column![header, text("loading the library…").font(DATA_FONT).size(13).color(DIM)].into();
-        };
+    fn pools_view<'a>(&'a self, lib: &'a Library) -> Element<'a, Message> {
         let counts = lib.counts();
-        if lib.is_empty() && !lib.folders.is_empty() {
-            return column![header, text("scanning the library folders… (the first scan reads every file once)").font(DATA_FONT).size(13).color(DIM)].padding([0, 24]).into();
-        }
         let mut pools = column![small("POOLS")].spacing(6);
         for pool in Pool::ALL {
             let n = counts.get(&pool).copied().unwrap_or(0);
@@ -1664,9 +1823,7 @@ impl Gui {
                     .style(move |_, s| btn(on, s)),
             );
         }
-        let folders = lib.folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n");
-        pools = pools.push(small("FOLDERS"));
-        pools = pools.push(text(if folders.is_empty() { "none: set ~/.config/mesh-vst/settings.json".into() } else { folders }).font(DATA_FONT).size(11).color(DIM));
+
         let mut files = column![small("FILES · move a file to another pool for good")].spacing(4);
         for e in lib.pool(self.pool).into_iter().take(400) {
             let path = e.path.clone();
@@ -1685,12 +1842,49 @@ impl Gui {
                 .align_y(Alignment::Center),
             );
         }
-        let panel = row![container(pools).width(240), scrollable(files).height(Length::Fill).width(Length::Fill)].spacing(24).padding([18, 24]);
-        column![
-            row![text("LIBRARY").font(DISPLAY_FONT).size(18).color(DIM), Space::new().width(Length::Fill), button(text("close").font(DATA_FONT).size(12)).on_press(Message::ToggleLibrary).style(|_, s| btn(false, s))].padding([12, 24]),
-            panel
-        ]
-        .into()
+        row![container(pools).width(200), scrollable(files).height(Length::Fill).width(Length::Fill)].spacing(24).into()
+    }
+}
+
+/// The library scan: a bar and how far it is while it runs, else what the
+/// last one did.
+fn scan_status() -> Element<'static, Message> {
+    let s = &worker::SCAN;
+    if !s.running.load(Ordering::Acquire) {
+        let ms = s.last_ms.load(Ordering::Relaxed);
+        let line = if ms == 0 {
+            String::new()
+        } else {
+            format!("last scan: {} files, {} read, {}", s.last_files.load(Ordering::Relaxed), s.last_read.load(Ordering::Relaxed), duration(ms))
+        };
+        return small_owned(line);
+    }
+    let (done, total) = (s.done.load(Ordering::Relaxed), s.total.load(Ordering::Relaxed));
+    if total == 0 {
+        return small_owned("scanning: listing the files…".into());
+    }
+    let elapsed = worker::now_ms().saturating_sub(s.started_ms.load(Ordering::Relaxed));
+    // The time left at the pace so far, once there is a pace.
+    let left = if done > 0 && elapsed > 2000 { format!(" · about {} left", duration(elapsed * (total - done) as u64 / done as u64)) } else { String::new() };
+    let permille = (done * 1000 / total).min(1000) as u16;
+    let bar = row![
+        container(Space::new().height(4)).width(Length::FillPortion(permille.max(1))).style(|_| container::Style { background: Some(Background::Color(ACCENT)), ..Default::default() }),
+        container(Space::new().height(4)).width(Length::FillPortion((1000 - permille).max(1))).style(|_| container::Style { background: Some(Background::Color(EDGE)), ..Default::default() }),
+    ];
+    column![bar, small_owned(format!("scanning {done} / {total} files · {} %{left}", permille / 10))].spacing(4).into()
+}
+
+fn small_owned(s: String) -> Element<'static, Message> {
+    text(s).font(DATA_FONT).size(11).color(DIM).into()
+}
+
+/// `45 s`, `3 min 20 s`.
+fn duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min {} s", s / 60, s % 60)
     }
 }
 

@@ -22,3 +22,12 @@ serde_json = "1.0"
 rtrb = "0.3"
 dirs = "6"
 memmap2 = "0.9"
+# The library folder picker: the system dialog (the XDG portal on Linux).
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+# Crash reports: the frames' addresses (crash.rs).
+backtrace = "0.3"
+# Sending reports to the relay (report.rs).
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

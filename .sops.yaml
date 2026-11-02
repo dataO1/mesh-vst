@@ -1,0 +1,11 @@
+keys:
+  # neo-16 (the age key in ~/.config/sops/age/keys.txt)
+  - &neo_16 age1en62lsra47a7c9k3n62qu308wx0uld4zdwqa8z9lzqgvas9mj4msswh8gq
+
+creation_rules:
+  # The report relay's secrets: github_token (fine-grained, Issues read/write
+  # on dataO1/mesh-vst), optionally cloudflare_api_token (else wrangler login).
+  - path_regex: ^report-relay/secrets\.yaml$
+    key_groups:
+      - age:
+          - *neo_16

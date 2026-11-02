@@ -8,6 +8,9 @@ description = "Headless CLAP host: plays the bundled plugin with a held note aga
 
 [dependencies]
 clack-host = { git = "https://github.com/prokopyl/clack.git", rev = "27ca283" }
-clack-extensions = { git = "https://github.com/prokopyl/clack.git", rev = "27ca283", features = ["params", "audio-ports", "audio-ports-config", "clack-host"] }
+clack-extensions = { git = "https://github.com/prokopyl/clack.git", rev = "27ca283", features = ["params", "audio-ports", "audio-ports-config", "gui", "clack-host"] }
 hound = "3.5"
 mesh-vst-core = { path = "../core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }

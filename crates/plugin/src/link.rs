@@ -25,6 +25,29 @@ pub const BARS: usize = 4;
 pub const BANDS: usize = 16;
 /// The host id meaning "the sidechain input".
 pub const SIDECHAIN: u64 = u64::MAX;
+/// What the audio thread's Splice did in the last block
+/// ([`crate::ui::UiShared::splice_state`]), for the log.
+pub mod state {
+    pub const NO_LINK: u8 = 0;
+    pub const NO_HOST: u8 = 1;
+    pub const FOLLOWING: u8 = 2;
+    /// The host's slot is gone or its heartbeat stale.
+    pub const HOST_MISSING: u8 = 3;
+    pub const SIDECHAIN_SILENT: u8 = 4;
+    pub const SIDECHAIN: u8 = 5;
+
+    pub fn name(s: u8) -> &'static str {
+        match s {
+            NO_LINK => "no link (the shared file did not open)",
+            NO_HOST => "no host",
+            FOLLOWING => "following its host",
+            HOST_MISSING => "host missing or stale",
+            SIDECHAIN_SILENT => "sidechain silent (no input routed?)",
+            SIDECHAIN => "following the sidechain",
+            _ => "?",
+        }
+    }
+}
 /// A slot whose heartbeat is older than this is free again.
 const STALE_MS: u64 = 3000;
 // v2 (2026-10-21): the bars carry a pitched lane's line and the form position (D46).
@@ -88,7 +111,7 @@ unsafe impl Send for Link {}
 unsafe impl Sync for Link {}
 
 /// The shared file: /dev/shm on Linux (memory only), the temp dir elsewhere.
-fn path() -> PathBuf {
+pub fn path() -> PathBuf {
     let shm = PathBuf::from("/dev/shm");
     let dir = if shm.is_dir() { shm } else { std::env::temp_dir() };
     dir.join("mesh-vst-link-v3")
@@ -268,6 +291,11 @@ impl SidechainOcc {
         let step = ((tick.rem_euclid(bar_ticks)) / mesh_vst_core::TICKS_PER_STEP as f64) as usize;
         let p = &mut self.peaks[step.min(STEPS_PER_BAR - 1)];
         *p = p.max(peak);
+    }
+
+    /// Whether the last whole bar had any signal.
+    pub fn heard(&self) -> bool {
+        self.last.is_some_and(|(_, p)| p.iter().any(|v| *v > 1e-4))
     }
 
     /// Occupancy for the bars from `bar` on: the last whole bar, scaled to its loudest step.

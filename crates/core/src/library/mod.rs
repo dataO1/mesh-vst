@@ -175,13 +175,21 @@ impl Library {
     /// Scan the folders: classify new and changed files, forget gone ones.
     /// Returns how many files were read. Blocking; run it off the audio thread.
     pub fn scan(&mut self) -> usize {
+        self.scan_with(&mut |_, _| {})
+    }
+
+    /// [`Self::scan`], calling `progress(done, total)` once the files are
+    /// listed, before each file and at the end.
+    pub fn scan_with(&mut self, progress: &mut dyn FnMut(usize, usize)) -> usize {
         let mut files = Vec::new();
         for f in &self.folders {
             walk(f, &mut files);
         }
+        let total = files.len();
         let mut read = 0;
         let mut entries = BTreeMap::new();
-        for path in files {
+        for (done, path) in files.into_iter().enumerate() {
+            progress(done, total);
             let Ok(meta) = fs::metadata(&path) else { continue };
             let size = meta.len();
             let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
@@ -198,6 +206,7 @@ impl Library {
             };
             entries.insert(path, entry);
         }
+        progress(total, total);
         self.entries = entries;
         read
     }
@@ -481,5 +490,20 @@ mod tests {
         lib.set_override(Path::new("/lib/3.wav"), Some(Pool::Perc));
         assert_eq!(lib.pool(Pool::Perc).len(), 1);
         assert_eq!(lib.find_hash(4).unwrap().path, PathBuf::from("/lib/3.wav"));
+    }
+
+    #[test]
+    fn scan_reports_progress_to_the_end() {
+        let dir = std::env::temp_dir().join(format!("mesh-vst-scan-progress-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a.wav", "b.wav", "notes.txt"] {
+            fs::write(dir.join(name), b"not audio").unwrap();
+        }
+        let mut lib = Library::new(vec![dir.clone()]);
+        let mut seen = Vec::new();
+        lib.scan_with(&mut |done, total| seen.push((done, total)));
+        fs::remove_dir_all(&dir).unwrap();
+        // The two audio files (unreadable ones count too), then the end.
+        assert_eq!(seen, vec![(0, 2), (1, 2), (2, 2)]);
     }
 }

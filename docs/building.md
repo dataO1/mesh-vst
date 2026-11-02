@@ -31,6 +31,28 @@ commits, tags `v<version>` and pushes. The tag starts the `release` workflow on 
 (`.github/workflows/release.yml`), which builds `nix build .#release` and publishes the Linux and
 Windows zips (CLAP and VST3) as a GitHub release.
 
+## Windows testing and crash reports
+
+```sh
+nix run .#wine-test -- out          # the Windows bundles under Wine (no GPU, no Windows machine needed)
+nix run .#symbolize -- report.json  # a crash report's frames as functions and source lines
+nix build .#windows-debug           # Windows bundles with their symbols in (for winedbg)
+```
+
+`wine-test` runs clap-validator, pluginval (with Steinberg's VST3 validator), pluginval's editor
+tests and `hostcheck gui` (the CLAP editor opened and closed in a loop at several scales, two
+instances) on software Vulkan, then checks that a test panic, a test access violation and a test
+wgpu error each leave a crash report. `out/summary.txt` lists the steps, `out/reports/*.txt` the
+resolved reports.
+
+The plugin writes crash reports to `%LOCALAPPDATA%\mesh-vst\reports` (`~/.cache/mesh-vst/reports`):
+panics from any thread, native crashes inside its own DLL (Windows), and wgpu validation errors,
+which it logs instead of letting wgpu end the host. The editor offers waiting reports on its next
+start (send, always send, dismiss), and SET has "report a bug". Sent reports go through the relay in
+`report-relay/` and become GitHub issues labelled `report`. The release ships the Windows debug
+symbols as `mesh-vst-windows-x86_64-debug-symbols.zip`, for resolving that release's reports.
+`MESH_VST_TEST_CRASH=panic|native|wgpu` crashes on purpose when the plugin starts.
+
 Single renders without a DAW:
 
 ```sh

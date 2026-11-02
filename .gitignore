@@ -2,3 +2,5 @@
 *.wav
 !crates/*/tests/data/*.wav
 /.direnv
+/report-relay/.wrangler
+/report-relay/node_modules

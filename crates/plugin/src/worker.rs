@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -128,6 +128,71 @@ pub fn library_folders() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// The library scan of this process, for the editor's progress line. One
+/// scan runs at a time ([`scan_library`]).
+pub struct ScanProgress {
+    pub running: AtomicBool,
+    /// Files listed, and gone through so far.
+    pub total: AtomicUsize,
+    pub done: AtomicUsize,
+    /// When the running scan started, or how long the last one took (ms).
+    pub started_ms: AtomicU64,
+    pub last_ms: AtomicU64,
+    /// The last scan's files, and how many of them it read (new or changed).
+    pub last_files: AtomicUsize,
+    pub last_read: AtomicUsize,
+}
+
+pub static SCAN: ScanProgress = ScanProgress {
+    running: AtomicBool::new(false),
+    total: AtomicUsize::new(0),
+    done: AtomicUsize::new(0),
+    started_ms: AtomicU64::new(0),
+    last_ms: AtomicU64::new(0),
+    last_files: AtomicUsize::new(0),
+    last_read: AtomicUsize::new(0),
+};
+static SCAN_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Scan the library folders and save the cache. A second caller waits for
+/// the running scan, then goes over its cache (quick: known files are not
+/// read again). Blocking; not on the audio thread.
+pub fn scan_library() -> Library {
+    let _one = SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache_file();
+    let mut lib = cache.as_deref().map(Library::load).unwrap_or_default();
+    lib.folders = library_folders();
+    if lib.folders.is_empty() {
+        return lib;
+    }
+    let start = now_ms();
+    SCAN.total.store(0, Ordering::Relaxed);
+    SCAN.done.store(0, Ordering::Relaxed);
+    SCAN.started_ms.store(start, Ordering::Relaxed);
+    SCAN.running.store(true, Ordering::Release);
+    crate::log::log!("scan: {} folders {:?}", lib.folders.len(), lib.folders);
+    let read = lib.scan_with(&mut |done, total| {
+        SCAN.total.store(total, Ordering::Relaxed);
+        SCAN.done.store(done, Ordering::Relaxed);
+    });
+    if let Some(c) = &cache {
+        if let Err(e) = lib.save(c) {
+            crate::log::log!("scan: could not save the cache {}: {e}", c.display());
+        }
+    }
+    let ms = now_ms().saturating_sub(start);
+    SCAN.last_ms.store(ms, Ordering::Relaxed);
+    SCAN.last_files.store(lib.len(), Ordering::Relaxed);
+    SCAN.last_read.store(read, Ordering::Relaxed);
+    SCAN.running.store(false, Ordering::Release);
+    crate::log::log!("scan: {} files, {read} read, {:.1} s", lib.len(), ms as f64 / 1000.0);
+    lib
+}
+
 /// The worker thread and its channels' audio-thread ends.
 pub struct Worker {
     pub requests: rtrb::Producer<Request>,
@@ -231,18 +296,7 @@ impl Job {
 
     /// The library, scanned on first use.
     fn library(&mut self) -> &Library {
-        self.library.get_or_insert_with(|| {
-            let cache = cache_file();
-            let mut lib = cache.as_deref().map(Library::load).unwrap_or_default();
-            lib.folders = library_folders();
-            if !lib.folders.is_empty() {
-                lib.scan();
-                if let Some(c) = &cache {
-                    let _ = lib.save(c);
-                }
-            }
-            lib
-        })
+        self.library.get_or_insert_with(scan_library)
     }
 
     fn load(&mut self, r: Request) -> Option<Ready> {
