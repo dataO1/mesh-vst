@@ -1418,7 +1418,7 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "hostcheck"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "clack-extensions",
  "clack-host",
@@ -2104,7 +2104,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-vst"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "backtrace",
  "basedrop",
@@ -2127,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-vst-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "assert_no_alloc",
  "basedrop",
