@@ -14,3 +14,5 @@ debug = 1
 # iced_baseview with file drag and drop forwarded to iced (vendor/iced_baseview, MIT/Apache).
 [patch.crates-io]
 iced_baseview = { path = "vendor/iced_baseview" }
+# iced_wgpu with hooks for wgpu errors and the GPU info (vendor/iced_wgpu, MIT).
+iced_wgpu = { path = "vendor/iced_wgpu" }

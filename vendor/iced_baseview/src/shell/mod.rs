@@ -760,8 +760,10 @@ async fn run_instance<P>(
                     }
                     Err(error) => match error {
                         compositor::SurfaceError::OutOfMemory => {
-                            // This is an unrecoverable error.
-                            panic!("{error:?}");
+                            // mesh vst patch: a panic here ends the host; skip the
+                            // frame instead (the next one may find memory again).
+                            present_span.finish();
+                            window.redraw_requested = true;
                         }
                         compositor::SurfaceError::Outdated | compositor::SurfaceError::Lost => {
                             present_span.finish();

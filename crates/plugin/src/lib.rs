@@ -160,6 +160,10 @@ pub struct MeshVst {
     /// The user's patterns the lanes play (D60), drums and bass; a lane the
     /// worker builds gets them too.
     books: Option<[Arc<mesh_vst_core::slots::PatternBook>; 2]>,
+    /// Keeps the GC thread alive while this instance lives; declared last, so
+    /// it drops after the lanes and the worker (the last instance stops the
+    /// thread before the host can unload the DLL).
+    _gc: mesh_vst_core::gc::GcUser,
 }
 
 
@@ -202,6 +206,7 @@ impl Default for MeshVst {
             since_redraw: 0,
             sync_load: std::env::var_os(SYNC_LOAD_ENV).is_some(),
             books: None,
+            _gc: mesh_vst_core::gc::GcUser::new(),
         }
     }
 }

@@ -35,7 +35,7 @@
 
         src = pkgs.lib.cleanSourceWith {
           src = ./.;
-          filter = path: type: (craneLib.filterCargoSources path type) || (builtins.match ".*bundler\\.toml$" path != null) || (builtins.match ".*/assets/.*" path != null);
+          filter = path: type: (craneLib.filterCargoSources path type) || (builtins.match ".*bundler\\.toml$" path != null) || (builtins.match ".*/assets/.*" path != null) || (builtins.match ".*\\.wgsl$" path != null);
         };
         common = {
           inherit src;

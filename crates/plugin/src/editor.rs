@@ -336,6 +336,7 @@ impl Gui {
             setter.set_parameter(&data.params.mode, Mode::Bass);
             setter.end_set_parameter(&data.params.mode);
         }
+        crate::log::log!("editor: open, instance {:016x}", data.shared.link_id.load(Ordering::Relaxed));
         let view = std::env::var("MESH_VST_DEMO_VIEW").unwrap_or_default();
         let demo_drag = view == "drag";
         let link = match crate::link::Link::open(data.shared.link_id.load(Ordering::Relaxed)) {

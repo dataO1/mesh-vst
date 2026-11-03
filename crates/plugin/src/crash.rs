@@ -95,6 +95,15 @@ pub fn install() {
             save(&r);
             previous(info);
         }));
+        // iced's GPU device: wgpu errors into the log and a report instead
+        // of a panic, and the chosen GPU into the setup info.
+        let _ = iced_wgpu::hooks::ERROR.set(|e| wgpu_error(e));
+        let _ = iced_wgpu::hooks::ADAPTER.set(|a| {
+            update(|m| {
+                m.gpu = Some(format!("{} ({:?}, {} {})", a.name, a.device_type, a.driver, a.driver_info));
+                m.gpu_backend = Some(format!("{:?}", a.backend));
+            })
+        });
         #[cfg(windows)]
         native::install();
     });

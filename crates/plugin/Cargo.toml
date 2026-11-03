@@ -26,6 +26,8 @@ memmap2 = "0.9"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 # Crash reports: the frames' addresses (crash.rs).
 backtrace = "0.3"
+# The hooks in the vendored iced_wgpu (crash.rs).
+iced_wgpu = "0.14"
 # Sending reports to the relay (report.rs).
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 

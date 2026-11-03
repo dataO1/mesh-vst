@@ -111,54 +111,52 @@
 //! 2. **Debug trait**: `Shared<T>` does not implement `Debug`. Use wrapper types
 //!    with manual `Debug` impls if needed (see `StemsLoadResult` in mesh-cue).
 //!
-//! 3. **GC thread runs forever**: The audio-gc thread is spawned once and never
-//!    terminates. This is intentional for audio applications that run until exit.
+//! 3. **The GC thread stops with its last user**: a plugin instance holds a
+//!    [`GcUser`]. When the last one drops, the thread collects once more and
+//!    ends, so no thread runs on in a plugin DLL the host unloads (a thread
+//!    left running there wakes in unmapped memory and crashes the host).
+//!    The next `gc_handle()` or `GcUser::new()` starts a new collector. A
+//!    `Shared` dropped while no collector runs is leaked, never freed unsafely.
 
 use basedrop::{Collector, Handle};
-use std::sync::mpsc;
-use std::sync::OnceLock;
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-/// Global handle for creating Shared<T> allocations
-///
-/// This is initialized once and can be cloned cheaply.
-/// The actual Collector lives on a dedicated GC thread.
-static GC_HANDLE: OnceLock<Handle> = OnceLock::new();
+/// The running collector: its handle, its thread and the plugin instances using it.
+struct Gc {
+    handle: Handle,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+    users: usize,
+}
 
-/// Initialize the global collector and return a handle
-fn init_gc() -> Handle {
-    // Channel to send the handle from GC thread to main thread
+static GC: Mutex<Option<Gc>> = Mutex::new(None);
+
+/// Start the GC thread: it owns the Collector (`!Sync`) and sends back a handle.
+fn start() -> Gc {
     let (tx, rx) = mpsc::channel();
-
-    // Spawn GC thread that owns the Collector
-    thread::Builder::new()
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let thread = thread::Builder::new()
         .name("audio-gc".to_string())
         .spawn(move || {
-
-            // Create collector on this thread (Collector is !Sync)
             let mut collector = Collector::new();
-
-            // Send a handle to the main thread
-            let handle = collector.handle();
-            tx.send(handle).expect("Failed to send GC handle");
-
+            tx.send(collector.handle()).expect("Failed to send GC handle");
             log::info!("Audio GC thread started");
-
-            // Run collection loop forever
-            loop {
-                // Collect all deferred drops
+            while !stop_thread.load(Ordering::Acquire) {
                 collector.collect();
-
-                // Sleep to avoid busy-waiting
-                // 100ms is fast enough for memory reclamation
-                thread::sleep(Duration::from_millis(100));
+                // 100ms is fast enough for memory reclamation; `GcUser::drop`
+                // unparks the thread to stop it at once.
+                thread::park_timeout(Duration::from_millis(100));
             }
+            collector.collect();
+            log::info!("Audio GC thread stopped");
         })
         .expect("Failed to spawn audio GC thread");
-
-    // Wait for handle from GC thread
-    rx.recv().expect("Failed to receive GC handle")
+    let handle = rx.recv().expect("Failed to receive GC handle");
+    Gc { handle, stop, thread, users: 0 }
 }
 
 /// Get a handle for creating Shared<T> allocations
@@ -175,5 +173,70 @@ fn init_gc() -> Handle {
 /// let stems = Shared::new(&gc_handle(), StemBuffers::with_length(1000));
 /// ```
 pub fn gc_handle() -> Handle {
-    GC_HANDLE.get_or_init(init_gc).clone()
+    let mut g = GC.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(start).handle.clone()
+}
+
+/// Keeps the GC thread alive; the last one to drop stops and joins it.
+/// Not for the audio thread (starting and joining block).
+pub struct GcUser(());
+
+impl GcUser {
+    pub fn new() -> Self {
+        let mut g = GC.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(start).users += 1;
+        GcUser(())
+    }
+}
+
+impl Default for GcUser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for GcUser {
+    fn drop(&mut self) {
+        let last = {
+            let mut g = GC.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_mut() {
+                Some(gc) if gc.users > 1 => {
+                    gc.users -= 1;
+                    None
+                }
+                Some(_) => g.take(),
+                None => None,
+            }
+        };
+        if let Some(gc) = last {
+            gc.stop.store(true, Ordering::Release);
+            gc.thread.thread().unpark();
+            let _ = gc.thread.join();
+        }
+    }
+}
+
+/// Whether a collector thread runs (for tests).
+pub fn running() -> bool {
+    GC.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_user_stops_the_thread_and_a_new_one_restarts_it() {
+        // Other tests share the global collector: hold a user while checking.
+        let a = GcUser::new();
+        let b = GcUser::new();
+        let shared = basedrop::Shared::new(&gc_handle(), vec![0u8; 1024]);
+        drop(a);
+        assert!(running());
+        drop(shared);
+        drop(b);
+        let c = GcUser::new();
+        assert!(running());
+        drop(c);
+    }
 }
